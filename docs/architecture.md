@@ -170,6 +170,37 @@ that has passed and cleared its timelock. Restricting it to the bot would make
 our uptime a treasury liveness dependency, which is the worst property a
 treasury tool can have.
 
+#### How big a `dao_treasury` can grow
+
+Some calls cost more as a treasury grows. Settling a proposal, on a vote or a
+tally, reads every member's weight. `bump` renews every member and every
+allowed recipient. The constructor writes an entry for each. Each of those is a
+ledger entry in the transaction's footprint, and a transaction may hold at most
+400 entries and write at most 200 (Stellar's per-transaction limits,
+[Resource limits & fees](https://developers.stellar.org/docs/networks/resource-limits-fees),
+the same numbers soroban-sdk 27 checks in tests). Past that the call fails for
+everyone, and a treasury that cannot settle a vote cannot vote to shrink itself
+either.
+
+Measured by `capacity` in `contracts/dao-treasury/src/test.rs`, keeping half of
+every storage limit and three quarters of the compute ones spare:
+
+| | The most, counted together | Why |
+|---|---|---|
+| Members and allowed recipients a treasury holds | **192** | `bump` needs one footprint entry for each plus three; settling, one per member plus about six |
+| Founders and recipients it is created with | **96** | the constructor writes one entry for each plus two; a treasury grows past that by vote, one entry at a time |
+
+With no margin at all, `bump` stops fitting at 397 members and recipients
+together, and settling at about 394 members. Instructions and memory are far
+from binding: `bump` at 192 uses about 25 million of the 400 million
+instructions a transaction may. `propose`, `execute` and `spend` read the same
+few entries at any size. The contract refuses nothing past these numbers yet;
+the tests fail if a change makes the numbers stop fitting.
+
+The numbers assume the treasury's entries are live, which is what `bump` is
+for. Restoring archived ones is a transaction of its own, with its own limit of
+200 entries read from disk.
+
 ### Treasuries held by a contract
 
 A workspace's treasury is one of two kinds, and they are signed for in

@@ -1297,3 +1297,343 @@ fn its_values_are_encoded_the_way_the_golden_file_says() {
         "the encoding has changed: see the comment on this test"
     );
 }
+
+/// How big a treasury can grow before a call stops fitting in a transaction.
+///
+/// Several paths cost more as a treasury grows: settling a proposal reads and
+/// renews every member's weight, on every vote and on a tally; `bump` renews
+/// every member and every allowed recipient; and the constructor writes one
+/// entry for each of them. Past some size a vote or a `bump` exceeds the
+/// network's per-transaction limits and fails for everyone, and the treasury
+/// cannot then vote to shrink itself either.
+///
+/// These measure each such call and fail if the maximum written in
+/// `docs/architecture.md` ("How big a `dao_treasury` can grow") stops fitting
+/// with the margin given there. The maximum is written there rather than in
+/// `lib.rs` so that writing it down does not change the contract's WASM.
+mod capacity {
+    use super::*;
+
+    /// Stellar's per-transaction limits, from "Resource limits & fees"
+    /// (https://developers.stellar.org/docs/networks/resource-limits-fees, read
+    /// 2026-12-22). They are the same as soroban-sdk 27.0.6's snapshot of the
+    /// Mainnet settings (`InvocationResourceLimits::mainnet()`, 2026-07-10).
+    mod limit {
+        pub const INSTRUCTIONS: i64 = 400_000_000; // tx_max_instructions
+        pub const MEMORY: i64 = 41_943_040; // tx_memory_limit
+        pub const FOOTPRINT: u32 = 400; // tx_max_footprint_entries
+        pub const DISK_READ_ENTRIES: u32 = 200; // tx_max_disk_read_entries
+        pub const DISK_READ_BYTES: u32 = 200_000; // tx_max_disk_read_bytes
+        pub const WRITE_ENTRIES: u32 = 200; // tx_max_write_ledger_entries
+        pub const WRITE_BYTES: u32 = 132_096; // tx_max_write_bytes
+        pub const EVENTS: u32 = 16_384; // tx_max_contract_events_size_bytes
+    }
+
+    /// The most members and allowed recipients, counted together, a treasury
+    /// can hold and still vote, tally and `bump` within the margin.
+    const MAX_HELD: u32 = 192;
+    /// The most founders and recipients, counted together, a treasury can be
+    /// created with. Lower than the above, because the constructor writes an
+    /// entry for each; a treasury grows past it by vote, one entry at a time.
+    const MAX_FOUNDING: u32 = 96;
+
+    /// What one call used, from the test environment's cost estimate.
+    #[derive(Clone, Debug)]
+    struct Cost {
+        call: &'static str,
+        instructions: i64,
+        mem_bytes: i64,
+        /// Ledger entries in the footprint, each counted once: the host counts
+        /// every entry it touches as one read, from memory or from disk, and a
+        /// written entry as a write as well.
+        entries: u32,
+        disk_read_entries: u32,
+        write_entries: u32,
+        disk_read_bytes: u32,
+        write_bytes: u32,
+        events_bytes: u32,
+    }
+
+    fn cost(env: &Env, call: &'static str) -> Cost {
+        let r = env.cost_estimate().resources();
+        Cost {
+            call,
+            instructions: r.instructions,
+            mem_bytes: r.mem_bytes,
+            entries: r.disk_read_entries + r.memory_read_entries,
+            disk_read_entries: r.disk_read_entries,
+            write_entries: r.write_entries,
+            disk_read_bytes: r.disk_read_bytes,
+            write_bytes: r.write_bytes,
+            events_bytes: r.contract_events_size_bytes,
+        }
+    }
+
+    fn find<'c>(costs: &'c [Cost], call: &str) -> &'c Cost {
+        costs.iter().find(|c| c.call == call).expect(call)
+    }
+
+    /// A treasury of `members` members of weight one and `allowed` recipients,
+    /// taken through every call the issue names: setup, propose, the vote that
+    /// settles, execute of a payment, spend, bump, and a tally after voting
+    /// has closed.
+    ///
+    /// The environment's own limit check is off, so that a treasury too big to
+    /// found can still be built here and its later calls measured; the limits
+    /// are checked on what was measured instead. `wasm` runs the release build
+    /// instead of the native contract, which is the only way the virtual
+    /// machine's own cost is counted.
+    fn measure(members: u32, allowed: u32, wasm: Option<&[u8]>) -> std::vec::Vec<Cost> {
+        let env = Env::default();
+        env.cost_estimate().disable_resource_limits();
+        env.cost_estimate().budget().reset_unlimited();
+        env.ledger().set_timestamp(START);
+
+        let people: std::vec::Vec<Address> =
+            (0..members).map(|_| Address::generate(&env)).collect();
+        let mut founders = Vec::new(&env);
+        for p in &people {
+            founders.push_back(member(p, 1));
+        }
+        let mut payable = Vec::new(&env);
+        for _ in 0..allowed {
+            payable.push_back(Address::generate(&env));
+        }
+        let payee = payable.get(0).unwrap();
+        let policy = Policy {
+            spend_limit: 1_000,
+            spend_window: DAY,
+            ..strict()
+        };
+        let args = (policy, founders, payable);
+        let contract = match wasm {
+            Some(code) => env.register(code, args),
+            None => env.register(DaoTreasury, args),
+        };
+        let mut out = std::vec![cost(&env, "setup")];
+
+        let client = DaoTreasuryClient::new(&env, &contract);
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        env.mock_all_auths();
+        token::StellarAssetClient::new(&env, &token).mint(&contract, &1_000_000);
+
+        let pay = Action::Pay(Payment {
+            token: token.clone(),
+            to: payee.clone(),
+            amount: 10,
+        });
+        let id = client.propose(&people[0], &pay, &memo(&env));
+        out.push(cost(&env, "propose"));
+
+        // Everyone votes for; the vote that settles it is the one measured.
+        // Every vote before it runs the same settling check over every
+        // member's weight, so none costs less in entries.
+        let mut settling = None;
+        for p in &people {
+            client.vote(p, &id, &true);
+            let voted = cost(&env, "vote (settling)");
+            if client.proposal(&id).status != Status::Open {
+                settling = Some(voted);
+                break;
+            }
+        }
+        out.push(settling.expect("the vote never settled"));
+
+        env.ledger().set_timestamp(START + 2 * DAY + 1);
+        client.execute(&id);
+        out.push(cost(&env, "execute (pay)"));
+
+        client.spend(&people[0], &token, &payee, &10);
+        out.push(cost(&env, "spend"));
+
+        client.bump();
+        out.push(cost(&env, "bump"));
+
+        // A proposal nobody voted on, tallied once voting has closed: the
+        // other path that reads every member's weight.
+        let left = client.propose(&people[0], &pay, &memo(&env));
+        env.ledger().set_timestamp(START + 4 * DAY);
+        client.tally(&left);
+        out.push(cost(&env, "tally (closed)"));
+        out
+    }
+
+    /// Whether a call fits the per-transaction limits divided by `margin`:
+    /// the footprint, writes, bytes and events by `storage`, which the test
+    /// environment counts exactly, and instructions and memory by `compute`, which it
+    /// undercounts for a native contract (no virtual machine).
+    fn fits(c: &Cost, storage: i64, compute: i64) -> Result<(), std::string::String> {
+        let checks: [(&str, i64, i64); 8] = [
+            (
+                "instructions",
+                c.instructions,
+                limit::INSTRUCTIONS / compute,
+            ),
+            ("memory bytes", c.mem_bytes, limit::MEMORY / compute),
+            (
+                "footprint entries",
+                c.entries.into(),
+                i64::from(limit::FOOTPRINT) / storage,
+            ),
+            (
+                "disk read entries",
+                c.disk_read_entries.into(),
+                i64::from(limit::DISK_READ_ENTRIES) / storage,
+            ),
+            (
+                "write entries",
+                c.write_entries.into(),
+                i64::from(limit::WRITE_ENTRIES) / storage,
+            ),
+            (
+                "disk read bytes",
+                c.disk_read_bytes.into(),
+                i64::from(limit::DISK_READ_BYTES) / storage,
+            ),
+            (
+                "write bytes",
+                c.write_bytes.into(),
+                i64::from(limit::WRITE_BYTES) / storage,
+            ),
+            (
+                "event bytes",
+                c.events_bytes.into(),
+                i64::from(limit::EVENTS) / storage,
+            ),
+        ];
+        for (what, used, allowed) in checks {
+            if used > allowed {
+                return Err(std::format!(
+                    "{} uses {used} {what}, over {allowed}",
+                    c.call
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The margin the documented maxima keep: half of every storage limit and
+    /// a quarter of the compute ones.
+    fn within_margin(c: &Cost) -> Result<(), std::string::String> {
+        fits(c, 2, 4)
+    }
+
+    #[test]
+    fn a_treasury_of_the_documented_size_can_still_vote_tally_and_bump() {
+        let half = MAX_HELD / 2;
+        for (members, allowed) in [(half, half), (MAX_HELD - 1, 1), (1, MAX_HELD - 1)] {
+            for c in measure(members, allowed, None) {
+                if c.call == "setup" {
+                    // Founded bigger than it could be, to stand for a treasury
+                    // that grew by vote: see the founding test below.
+                    continue;
+                }
+                if let Err(why) = within_margin(&c) {
+                    panic!("{members} members and {allowed} recipients: {why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_treasury_of_the_founding_size_can_be_created() {
+        let half = MAX_FOUNDING / 2;
+        for (members, allowed) in [(MAX_FOUNDING - 1, 1), (half, half), (1, MAX_FOUNDING - 1)] {
+            let costs = measure(members, allowed, None);
+            if let Err(why) = within_margin(find(&costs, "setup")) {
+                panic!("founding {members} members and {allowed} recipients: {why}");
+            }
+        }
+    }
+
+    /// The measurement is not vacuous: what grows with the treasury grows by
+    /// one entry for each member or recipient, and what does not, does not.
+    #[test]
+    fn what_grows_with_a_treasury_grows_by_an_entry_a_head() {
+        let small = measure(3, 1, None);
+        let half = MAX_HELD / 2;
+        let big = measure(half, half, None);
+        let grew = |call: &str| find(&big, call).entries - find(&small, call).entries;
+        let added_members = half - 3;
+        let added_allowed = half - 1;
+
+        assert_eq!(grew("bump"), added_members + added_allowed);
+        assert_eq!(grew("vote (settling)"), added_members);
+        assert_eq!(grew("tally (closed)"), added_members);
+        assert_eq!(grew("setup"), added_members + added_allowed);
+        assert_eq!(
+            find(&big, "setup").write_entries - find(&small, "setup").write_entries,
+            added_members + added_allowed
+        );
+        for call in ["propose", "execute (pay)", "spend"] {
+            assert_eq!(
+                grew(call),
+                0,
+                "{call} should not read more as the treasury grows"
+            );
+        }
+    }
+
+    /// Past the limit, with no margin at all: a treasury of 200 members and
+    /// 200 recipients cannot `bump`, which is the failure these guard against.
+    #[test]
+    fn past_the_limit_a_bump_does_not_fit_at_all() {
+        let costs = measure(200, 200, None);
+        let bump = find(&costs, "bump");
+        assert!(bump.entries > limit::FOOTPRINT, "{bump:?}");
+        assert!(fits(bump, 1, 1).is_err());
+    }
+
+    /// Prints the tables in the pull request for issue #14. Not run by
+    /// default: it measures well past the documented maximum, and with the
+    /// release WASM when it has been built (`make build-contracts`).
+    ///
+    ///   cargo test --manifest-path contracts/Cargo.toml -p dao-treasury \
+    ///     capacity::table -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn table() {
+        let wasm = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../target/wasm32v1-none/release/dao_treasury.wasm"
+        ))
+        .ok();
+        let sizes = [
+            (3, 1),
+            (48, 48),
+            (95, 1),
+            (96, 96),
+            (191, 1),
+            (1, 191),
+            (128, 128),
+            (200, 200),
+        ];
+        for (label, code) in [("native", None), ("wasm", wasm.as_deref())] {
+            if label == "wasm" && code.is_none() {
+                std::println!("no release WASM built; skipping the WASM table");
+                continue;
+            }
+            std::println!("\n{label}\n| members | recipients | call | footprint entries | writes | instructions | memory (bytes) | within margin |");
+            std::println!("|---:|---:|---|---:|---:|---:|---:|---|");
+            for (members, allowed) in sizes {
+                for c in measure(members, allowed, code) {
+                    let verdict = match (within_margin(&c), fits(&c, 1, 1)) {
+                        (Ok(()), _) => "yes".into(),
+                        (Err(why), Ok(())) => std::format!("no: {why}"),
+                        (Err(_), Err(why)) => std::format!("**does not fit**: {why}"),
+                    };
+                    std::println!(
+                        "| {members} | {allowed} | {} | {} | {} | {} | {} | {verdict} |",
+                        c.call,
+                        c.entries,
+                        c.write_entries,
+                        c.instructions,
+                        c.mem_bytes
+                    );
+                }
+            }
+        }
+    }
+}
