@@ -531,6 +531,181 @@ What it does not cover, stated so nobody finds it out:
 - The approve page shows the network's weight. Whether the policy is met is
   said in chat: `/approve`, and `/execute` when it holds a payment back.
 
+#### On chain, for a smart-account treasury (proposed)
+
+Nothing in this section is built. It is the mapping to agree on before any
+compiler is written, because the two models do not line up one to one.
+
+The plan is a third kind of treasury. Each treasury would get its own smart
+account built from OpenZeppelin `stellar-accounts` v0.8.0, whose context rules
+mirror the approval policy in force. Members stay `Delegated` signers, using
+the wallets they already have. **`dao_treasury` is unchanged.** It keeps no
+approval policy, and none of this goes into it, for the reason given in
+"Where it is enforced" above.
+
+**What OpenZeppelin gives.** Every path below is in
+[`OpenZeppelin/stellar-contracts` at tag `v0.8.0`](https://github.com/OpenZeppelin/stellar-contracts/tree/v0.8.0/packages/accounts)
+(commit `ddc327e`), under `packages/accounts/`, unless it says *main*.
+
+- **Rules and scopes.** A context rule binds a set of signers and policies to
+  one scope: `Default` (any call), `CallContract(address)`, or a contract
+  deployment (`ContextRuleType` in `src/smart_account/storage.rs`). It can
+  expire at `valid_until`, which is a ledger sequence and not a time
+  (`ContextRuleEntry`, same file).
+- **The caller picks the rule.** For each call it authorises, the caller names
+  the rule to check it against (`AuthPayload::context_rule_ids`). No rule is
+  searched for ("Authorization Matching Algorithm" in
+  `src/smart_account/mod.rs`). So every rule that matches a payment is a way to
+  make it, and the weakest such rule is the treasury's real policy on chain.
+- **How a rule passes.** Every policy on a rule must pass. A rule with no
+  policies needs all of its signers (same section of `src/smart_account/mod.rs`).
+- **Limits.** A rule holds at most 15 signers and 5 policies (`MAX_SIGNERS` and
+  `MAX_POLICIES` in `src/smart_account/mod.rs`). An account can hold any number
+  of rules (`README.md`). A classic account allows 20 signers.
+- **The three policies v0.8.0 ships** (`src/policies/`):
+  - `simple_threshold.rs`: N of the rule's signers.
+  - `weighted_threshold.rs`: a weight per signer and a threshold. A signer
+    missing from the weight map weighs nothing (`calculate_weight`).
+  - `spending_limit.rs`: installed only on a `CallContract` rule. It admits
+    only `transfer`, reads only the amount (the third argument, never the
+    recipient), and caps the total over the last `period_ledgers` ledgers.
+    It allows at most 815 transfers in a window (`MAX_HISTORY_ENTRIES`), and
+    needs one authenticated signer of the rule but counts no more.
+- **A payee allowlist is only on main.** `recipient_guard` is on *main*
+  (`src/policies/recipient_guard.rs` at `239b89c`, 2026-12-22) and in no
+  release. It admits only `transfer` to a listed `to`, matched exactly,
+  muxed ID included. Its own warning says a signer who is also in another
+  rule, such as a `Default` rule without the guard, can pay anyone through
+  that rule.
+- **Thresholds don't follow signer changes.** Threshold policies are not told
+  when their rule's signers change ("Security Warning: Signer Set Divergence"
+  in `src/policies/simple_threshold.rs` and `src/policies/weighted_threshold.rs`;
+  "Caveats" in `README.md`).
+- **The account can lock itself.** Every management call (rules, signers,
+  policies) is authorised by the account itself, so it needs a valid `Default`
+  rule or a `CallContract` rule for the account's own address. If the last one
+  is removed or lapses, the account is locked for good ("Losing the Last
+  Administrative Rule" in `README.md`; `remove_context_rule` in
+  `src/smart_account/mod.rs`).
+- **Clients build delegated signers' entries.** A `Delegated` signer
+  authorises a nested `__check_auth` entry that simulation does not return.
+  The client builds it (`Signer::Delegated` in `src/smart_account/storage.rs`).
+
+**The mapping.** Sort the tiers by `Above`, so A₁ < A₂ < … < Aₙ. A payment of
+amount p needs R(p) signers: the largest `Signers` of any tier with Aₜ < p, as
+`evaluatePolicy` takes it. That splits payments into bands:
+
+- band 0 is p ≤ A₁;
+- band k is Aₖ < p ≤ Aₖ₊₁;
+- band n is p > Aₙ.
+
+Each band gets one rule, scoped to `CallContract(asset)`. Here `asset` is the
+contract of the deployment's asset, which is what a proposal's `Amount` is
+counted in. Its signers are the members.
+
+| `store.ApprovalRules` | On chain | What differs |
+|---|---|---|
+| `Tiers[].Above` | Band k < n's rule carries `spending_limit` with a limit of Aₖ₊₁ over a window. Band n's rule has none. | The cap is a rolling total, not a cap on each payment (see below). |
+| `Tiers[].Signers` | `simple_threshold` with Rₖ on band k's rule, the largest `Signers` among the tiers that apply to it. | Band 0 has no tier. A classic treasury falls back to the account's own thresholds, and a smart account has none (question 1). |
+| `Tiers[].Role` | `weighted_threshold` on the same rule: weight 1 for each member holding the role or a higher one (`Role.AtLeast`), 0 for the rest, threshold 1. With `simple_threshold` beside it, both must pass, which is exactly "Rₖ different signers, one of them with the role". | Today the role is read from stelfin's database when the payment is submitted. On chain it is whoever held the role when the weights were last written. |
+| `Payees[].Address` | v0.8.0: nothing. *main*: `recipient_guard` listing them, on every band's rule. | `Payees[].Name` stays off chain. |
+| `Outside` = `allow` | No guard. | None. |
+| `Outside` = `refuse` | v0.8.0: nothing. *main*: the guard on every band's rule. | The `Default` rule still pays anyone. |
+| `Outside` = `extra` | v0.8.0: nothing. *main*: each band twice. One rule carries the guard and needs Rₖ. One doesn't and needs max(Rₖ, 1) + 1, as `evaluatePolicy` adds. | Twice the rules to keep in step. |
+| `Hold` | Nothing. | No OZ policy has a start time, and `valid_until` is only an end. |
+| *(no field)* | One `Default` rule: the members as signers, and `simple_threshold` at least Rₙ and at least what a policy change needs. | It matches any call, payments included, and it is the rule every management call needs. So it is the true ceiling (question 6). |
+| `valid_until` | Not used: no field of `ApprovalRules` expires. It would fit a time-limited budget, a band rule that lapses, counted in ledgers. | Question 2. |
+
+**Not enforced on chain; stelfin keeps enforcing it.** So nobody is told the
+network enforces more than it does:
+
+- **The hold**, always.
+- **The payee list and `Outside`**, entirely on v0.8.0. With main's
+  `recipient_guard`, they hold only for transfers through guarded rules, and
+  never through the `Default` rule.
+- **Each payment's own tier.** On chain a band's cap is a rolling total, so
+  stelfin still checks every payment against its own amount.
+- **Roles as they are now.** The chain knows the holders as of the last
+  sync.
+- **Payee names, and the statement text** the signers agreed to.
+- **What a classic treasury's policy doesn't cover either:** contract calls
+  through `/invoke`, and `/limits`. The list above applies to both kinds.
+
+**Per payment, or a rolling total.** A tier is per payment: "a payment over
+1,000 needs 3 signers". Band k's rule instead lets Rₖ signers move at most
+Aₖ₊₁ *in total* over the window. That is never looser for a single payment: a
+payment over Aₖ₊₁ cannot pass band k's rule at all, and a smaller one can
+always be signed under a higher band. It is stricter on a busy day. Once a
+band's allowance is used up, the next payment in that band needs the next
+band's signers, however small it is.
+
+The window would be a day, 17,280 ledgers at the five seconds a ledger that
+OZ's own example in `src/policies/spending_limit.rs` assumes. Ledgers are not a
+fixed length of time.
+
+What signers are told:
+
+- `/policy` and the signing page would say both rules. For example: "stelfin
+  asks each payment over 1,000 for 3 of you. On chain, payments that 2 of you
+  sign may add up to 1,000 in any day (17,280 ledgers); past that, the next
+  needs 3 of you." The chain's rule is the one a signer who submits elsewhere
+  is held to.
+- When stelfin builds a payment it picks the lowest band whose window has
+  room, reading the policy's stored total for that rule. If that pushes a
+  payment up a band, it says so before anyone signs: "this needs 3 signatures,
+  not 2, because today's 2-signer allowance is used".
+
+**When a member joins or leaves.** Every rule lists the members, so every
+change touches every rule. There are n + 2 rules, or 2(n + 1) + 1 with
+`Outside` = `extra`. All of them change in one management transaction, signed
+under the `Default` rule.
+
+- **Joining.** `add_signer` on every rule. stelfin's tiers are absolute counts
+  ("N different signers"), not fractions, so a threshold of N still means what
+  the tier meant. OZ's warning that a 3-of-3 silently becomes a 3-of-5 is about
+  fractions, which no stelfin tier is. The new member gets a role weight only
+  on rules whose role they hold.
+- **Leaving.** Before `remove_signer`, check that every rule stays reachable:
+  each threshold is no more than the signers left, and each role rule keeps a
+  holder. Lower a threshold before the removal, in the same transaction, as
+  OZ says. Remove the member's weight from the role maps too. A removal that
+  would leave the `Default` rule unreachable is refused, the way the classic
+  lockout check refuses one, because it would lock the account for good.
+- **A role changing in chat.** The weights are rewritten in a management
+  transaction. Until it lands, the chain holds the old holders and stelfin
+  checks the new ones, so a payment has to satisfy both.
+
+**Open questions for the maintainers.**
+
+1. **The base.** What does band 0, below every tier, need? A classic treasury
+   has the account's medium threshold. A smart account would need a base
+   signer count set when the treasury is created.
+2. **Windows and expiry.** Is a day the right window, and should a treasury
+   choose its own? How are ledger counts, for windows and for any
+   `valid_until`, shown as time?
+3. **More than 15 members.** A rule holds 15 signers. Choose a signing group of
+   up to 15, or refuse a smart-account treasury with more members?
+4. **The payee list.** Wait for `recipient_guard` in an audited release, or
+   ship with the payee list and `Outside` enforced by stelfin only, and say
+   so?
+5. **The hold.** Keep it off chain, or add a payee to the guard only when their
+   hold ends? That needs a management transaction, signed under the `Default`
+   rule, at that moment.
+6. **The `Default` rule.** Should its threshold be the top band's Rₙ, or a
+   separate admin threshold, as a policy change takes the medium threshold
+   today? It authorises any call, so whatever it is, it is the most any
+   payment really needs.
+7. **Keeping rules in step.** After each policy version, member change or role
+   change, stelfin would propose the management transaction. Should payments
+   be refused while one is pending, or only flagged?
+8. **Wallets.** Can the wallets members use sign the nested `__check_auth`
+   entry a `Delegated` signer needs? If not, are `External` signers (an
+   ed25519 or passkey verifier) acceptable instead, at the cost of a key per
+   member that is not their wallet?
+9. **Other assets.** Only the deployment's asset gets band rules, so a payment
+   in any other asset the account holds falls to the `Default` rule. Refuse
+   other assets, or give each one its own bands?
+
 ### What is next
 
 Nothing on this list is waiting to be built. What is left is what no test here
