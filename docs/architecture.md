@@ -350,9 +350,13 @@ into the call. Restores are described by both renderers and pinned in the
 golden corpus; none has been run on chain, because a test cannot make testnet
 archive something on demand.
 
-`ExtendFootprintTtl` is still not assembled. Nothing asks for it: extending is
-paying ahead of time to avoid a restore, and restoring when it is needed is
-built.
+`settlement.Assemble` writes the footprint into an `ExtendFootprintTtl` or a
+`RestoreFootprint` as it does into a contract call, under the same rules: a
+signed envelope refused, a footprint over the ceiling refused, the sequence
+and time bounds kept. `PrepareExtension` (with its own, lower ceiling checked
+first) and `BuildRestore` both go through it, so those rules live in one
+place. Nothing extends or restores on its own account: extending is paying
+ahead of time to avoid a restore, and a restore is still a proposal of its own.
 
 ### Smaller things, each reachable today
 
@@ -443,8 +447,6 @@ What end-to-end still does not cover:
 - `connector`'s rate limiter is in-process, so two instances of stelfin each
   allow the full rate. Making it shared costs a round trip to Postgres on the
   hot path of every connector call.
-- `settlement.Assemble` refuses `ExtendFootprintTtl` and `RestoreFootprint`
-  rather than assembling them. Neither is reachable from chat yet.
 - Restoring archived Soroban state is surfaced (`ErrArchivedState`) and never
   done automatically, because restoring costs money and changes what the
   transaction does.
